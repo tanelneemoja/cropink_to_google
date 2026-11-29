@@ -12,7 +12,7 @@ DEFAULT_CROPINK_FEED_URL = (
     "https://backend.ballzy.eu/et/amfeed/feed/download"
     "?id=102&file=cropink_et.xml"
 )
-
+ 
 REQUEST_TIMEOUT = 120
 SELLER_NAME = "Streetbrand OÜ"
 TARGET_COUNTRY = "EE"
