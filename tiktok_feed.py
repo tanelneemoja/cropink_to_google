@@ -6,7 +6,7 @@ import requests
 
 FEED_URL = "https://f.cropink.com/feed/11e9623b-ed98-4a61-a9f6-445782c38aa4/tt"
 OUTPUT_FILE = "tiktok_catalog_feed.csv"
-
+ 
 # Headers aligned with TikTok Template Example
 HEADERS = [
     "sku_id", "title", "description", "availability", "condition", "price", "link", 
