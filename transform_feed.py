@@ -34,7 +34,7 @@ def transform_ballzy_feeds():
     # The column we need to target is 'g:link'
     link_col = 'g:link'
     
-    markets = ['lv', 'lt', 'fi']
+    markets = ['lv', 'lt', 'fi', 'en']
     for lang in markets:
         df_market = df.copy()
         # Transform the link column only
