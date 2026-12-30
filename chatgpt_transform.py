@@ -10,8 +10,7 @@ import pandas as pd
 import requests
  
 DEFAULT_CROPINK_FEED_URL = (
-    "https://backend.ballzy.eu/et/amfeed/feed/download"
-    "?id=102&file=cropink_et.xml"
+    "https://docs.google.com/spreadsheets/d/12Sm5z44rIO9orkzRvZkqnzuCC_LZ9arqZmbxySXc3FE/edit?gid=1053420020#gid=1053420020"
 )
  
 REQUEST_TIMEOUT = 120
