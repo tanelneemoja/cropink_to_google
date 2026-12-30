@@ -43,6 +43,12 @@ BALTIC_FEED_URL = (
 )
 
 BALTIC_OUTPUT = "chatgpt_ads_feed_baltics_en.csv"
+# The same products split by business line. In Ads Manager use either
+# these two or the combined file, not both.
+BALTIC_LINE_OUTPUTS = {
+    "lifestyle": "chatgpt_ads_feed_baltics_en_lifestyle.csv",
+    "basketball": "chatgpt_ads_feed_baltics_en_basketball.csv",
+}
 BALTIC_TEST_OUTPUT = "chatgpt_ads_feed_baltics_en_test10.csv"
 
 # OpenAI documents the list only as JSON (["EE","LV","LT"]), not for CSV.
@@ -359,9 +365,14 @@ def build_baltic_products(xml_data):
     """One row per product, valid for EE, LV and LT, with /en/ links."""
     root = ET.fromstring(xml_data)
     ns = {"g": "http://base.google.com/ns/1.0"}
-    allowed = set().union(*ALLOWED_FOOTWEAR.values())
+    line_by_kind = {
+        kind: line
+        for line, kinds in ALLOWED_FOOTWEAR.items()
+        for kind in kinds
+    }
 
     out = []
+    by_line = {line: [] for line in ALLOWED_FOOTWEAR}
     seen = set()
     skipped = {
         "not footwear": 0,
@@ -382,7 +393,7 @@ def build_baltic_products(xml_data):
             "",
             clean_text(category).lower(),
         )
-        if kind not in allowed:
+        if kind not in line_by_kind:
             skipped["not footwear"] += 1
             continue
 
@@ -447,6 +458,7 @@ def build_baltic_products(xml_data):
         seen.add(item_id)
         rewritten += was_rewritten
         out.append(product)
+        by_line[line_by_kind[kind]].append(product)
 
     print("\nBALTIC FEED (EE + LV + LT, EN links)")
     print(f"Valid products:        {len(out):,}")
@@ -454,9 +466,10 @@ def build_baltic_products(xml_data):
     for reason, count in skipped.items():
         print(f"Skipped, {reason}: {count:,}")
 
-    if not out:
-        raise ValueError("no valid products")
-    return out
+    for line, items in by_line.items():
+        if not items:
+            raise ValueError(f"no valid {line} products")
+    return out, by_line
 
 
 def save_file(products, filename, columns=COLUMNS):
@@ -537,10 +550,14 @@ def main():
     # A problem here must not stop the other feeds in the workflow.
     # The previously published Baltic file then stays in place.
     try:
-        baltic = build_baltic_products(
+        baltic, baltic_by_line = build_baltic_products(
             download_feed(BALTIC_FEED_URL)
         )
         save_file(baltic, BALTIC_OUTPUT, BALTIC_COLUMNS)
+        for line, filename in BALTIC_LINE_OUTPUTS.items():
+            save_file(
+                baltic_by_line[line], filename, BALTIC_COLUMNS
+            )
         save_file(baltic[:10], BALTIC_TEST_OUTPUT, BALTIC_COLUMNS)
     except Exception as exc:
         print(f"::error::Baltic feed not updated: {exc}")
@@ -554,6 +571,7 @@ def main():
 
     names = [
         BALTIC_TEST_OUTPUT,
+        *BALTIC_LINE_OUTPUTS.values(),
         BALTIC_OUTPUT,
         "openai_diag_lifestyle_1.csv",
         "openai_diag_lifestyle_10.csv",
