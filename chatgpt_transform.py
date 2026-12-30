@@ -1,5 +1,6 @@
-
 import csv
+import html
+import io
 import os
 import re
 import sys
@@ -32,6 +33,51 @@ COLUMNS = [
     "is_eligible_checkout",
     "is_ads_eligible",
 ]
+
+# ---------------------------------------------------------------
+# Combined EE + LV + LT feed with English links
+# Source: "EN" tab of the "Ballzy - Transform Cropink links" sheet
+# ---------------------------------------------------------------
+BALTIC_SHEET_ID = "12Sm5z44rIO9orkzRvZkqnzuCC_LZ9arqZmbxySXc3FE"
+BALTIC_SHEET_GID = "1053420020"
+
+# Used if the sheet can't be read. transform_feed.py writes this file
+# to the repo with the same rows and columns as the EN tab.
+BALTIC_FALLBACK_CSV = "ballzy_en_catalogue.csv"
+
+BALTIC_OUTPUT = "chatgpt_ads_feed_baltics_en.csv"
+BALTIC_TEST_OUTPUT = "chatgpt_ads_feed_baltics_en_test10.csv"
+
+# OpenAI documents the list only as JSON (["EE","LV","LT"]), not for CSV.
+# If Ads Manager rejects this value, use '["EE","LV","LT"]' instead.
+BALTIC_TARGET_COUNTRIES = "EE,LV,LT"
+STORE_COUNTRY = "EE"
+
+# Off: sale prices in the sheet did not match ballzy.eu when checked.
+INCLUDE_SALE_PRICE = False
+
+BALTIC_COLUMNS = (
+    COLUMNS[:COLUMNS.index("target_countries") + 1]
+    + ["store_country"]
+    + COLUMNS[COLUMNS.index("target_countries") + 1:]
+    + (["sale_price"] if INCLUDE_SALE_PRICE else [])
+)
+
+COLOR_EN = {
+    "pruun": "brown",
+    "beež": "beige",
+    "helesinine": "light blue",
+    "roheliune": "green",
+    "kamuflaaž": "camouflage",
+}
+
+ENGLISH_WORDS = set(
+    "the and with for is are of to your you in this these that from".split()
+)
+ESTONIAN_WORDS = set(
+    "ja on ning sa et mis oma kui see selle need jalatsid tossud "
+    "sinu ka või spordiriided eritoode ballzy veebipoest".split()
+)
 
 LIFESTYLE_SIZES = [1, 10, 50, 100, 250, 500, 1000]
 BASKETBALL_SIZES = [1, 10, 50, 100, 250]
@@ -279,10 +325,191 @@ def build_products(xml_data):
     return out
 
 
-def save_file(products, filename):
+def read_baltic_source():
+    """Return the EN tab, or the matching catalogue CSV in the repo."""
+    required = {
+        "id", "title", "description", "link", "price",
+        "availability", "brand", "product_type",
+    }
+
+    def parse(text):
+        df = pd.read_csv(
+            io.StringIO(text), dtype=str, keep_default_na=False
+        )
+        df.columns = [
+            re.sub(r"^g:", "", str(c).strip()) for c in df.columns
+        ]
+        missing = required - set(df.columns)
+        if missing:
+            raise ValueError(f"missing columns: {sorted(missing)}")
+        if df.empty:
+            raise ValueError("no product rows")
+        return df
+
+    url = (
+        f"https://docs.google.com/spreadsheets/d/{BALTIC_SHEET_ID}"
+        f"/export?format=csv&gid={BALTIC_SHEET_GID}"
+    )
+
+    try:
+        response = requests.get(url, timeout=REQUEST_TIMEOUT)
+        response.raise_for_status()
+        df = parse(response.content.decode("utf-8-sig"))
+        print(f"Baltic source: Google Sheet EN tab ({len(df):,} rows)")
+        return df
+    except Exception as exc:
+        print(
+            "::warning::EN sheet not readable "
+            f"({type(exc).__name__}). Is it shared as 'Anyone with the "
+            f"link: Viewer'? Using {BALTIC_FALLBACK_CSV} instead."
+        )
+
+    with open(BALTIC_FALLBACK_CSV, encoding="utf-8-sig") as f:
+        df = parse(f.read())
+    print(f"Baltic source: {BALTIC_FALLBACK_CSV} ({len(df):,} rows)")
+    return df
+
+
+def english_description(row, title, brand):
+    """Keep English copy; replace Estonian copy with product facts."""
+    text = clean_text(html.unescape(row["description"]))
+    text = re.sub(r"\s*Vaata lähemalt ballzy\.eu\.?\s*$", "", text)
+
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    english = sum(w in ENGLISH_WORDS for w in words)
+    estonian = sum(w in ESTONIAN_WORDS for w in words)
+    if english > estonian:
+        return text, False
+
+    name = title
+    if brand.lower() not in title.lower():
+        name = f"{brand} {title}"
+
+    color = clean_text(row.get("color", "")).lower()
+    color = COLOR_EN.get(color, color)
+    # The feed contains a few numeric codes instead of colours.
+    in_color = f" in {color}" if color.isascii() and re.fullmatch(
+        r"[a-z ]+", color
+    ) else ""
+
+    kind = clean_text(row["product_type"])
+    kind = kind[:1] + kind[1:].lower()
+    return f"{name}. {kind}{in_color}, available at Ballzy.", True
+
+
+def build_baltic_products(xml_products):
+    """One row per product, valid for EE, LV and LT, with /en/ links.
+
+    Photos come from the XML because the sheet's Cropink images have
+    a price printed on them.
+    """
+    images = {
+        p["item_id"]: p["image_url"]
+        for line in xml_products.values()
+        for p in line
+    }
+    allowed = set().union(*ALLOWED_FOOTWEAR.values())
+
+    out = []
+    seen = set()
+    skipped = {
+        "not footwear": 0,
+        "no product photo": 0,
+        "not an /en/ link": 0,
+        "missing value": 0,
+        "duplicate ID": 0,
+    }
+    rewritten = 0
+
+    for row in read_baltic_source().to_dict("records"):
+        kind = re.sub(
+            r"^(?:men's|women's|kids')\s+",
+            "",
+            clean_text(row["product_type"]).lower(),
+        )
+        if kind not in allowed:
+            skipped["not footwear"] += 1
+            continue
+
+        item_id = clean_text(row["id"])
+        image_url = images.get(item_id, "")
+        if not image_url or image_url.lower().split("?")[0].endswith(
+            "/logo.png"
+        ):
+            skipped["no product photo"] += 1
+            continue
+
+        url = force_https(row["link"])
+        if not url.startswith("https://ballzy.eu/en/"):
+            skipped["not an /en/ link"] += 1
+            continue
+
+        title = clean_text(html.unescape(row["title"]))
+        brand = clean_text(html.unescape(row["brand"]))
+        description, was_rewritten = english_description(
+            row, title, brand
+        )
+
+        price = ET.Element("price")
+        price.text = row["price"]
+        availability = ET.Element("availability")
+        availability.text = row["availability"]
+
+        product = {
+            "item_id": item_id,
+            "title": title,
+            "description": description,
+            "url": url,
+            "image_url": image_url,
+            "brand": brand,
+            "price": parse_price(price),
+            "availability": parse_availability(availability),
+            "seller_name": SELLER_NAME,
+            "target_countries": BALTIC_TARGET_COUNTRIES,
+            "store_country": STORE_COUNTRY,
+            "is_eligible_search": "true",
+            "is_eligible_checkout": "false",
+            "is_ads_eligible": "true",
+        }
+
+        if not all(product.values()):
+            skipped["missing value"] += 1
+            continue
+
+        if item_id in seen:
+            skipped["duplicate ID"] += 1
+            continue
+
+        if INCLUDE_SALE_PRICE:
+            sale = ET.Element("sale_price")
+            sale.text = row.get("sale_price", "")
+            sale_price = parse_price(sale)
+            if sale_price and not (
+                0 < float(sale_price.split()[0])
+                < float(product["price"].split()[0])
+            ):
+                sale_price = ""
+            product["sale_price"] = sale_price
+
+        seen.add(item_id)
+        rewritten += was_rewritten
+        out.append(product)
+
+    print("\nBALTIC FEED (EE + LV + LT, EN links)")
+    print(f"Valid products:       {len(out):,}")
+    print(f"Descriptions replaced: {rewritten:,}")
+    for reason, count in skipped.items():
+        print(f"Skipped, {reason}: {count:,}")
+
+    if not out:
+        raise ValueError("no valid products")
+    return out
+
+
+def save_file(products, filename, columns=COLUMNS):
     df = pd.DataFrame(
         products,
-        columns=COLUMNS,
+        columns=columns,
     )
 
     df.to_csv(
@@ -354,6 +581,15 @@ def main():
         "chatgpt_ads_feed_basketball.csv",
     )
 
+    # A problem here must not stop the other feeds in the workflow.
+    # The previously published Baltic file then stays in place.
+    try:
+        baltic = build_baltic_products(products)
+        save_file(baltic, BALTIC_OUTPUT, BALTIC_COLUMNS)
+        save_file(baltic[:10], BALTIC_TEST_OUTPUT, BALTIC_COLUMNS)
+    except Exception as exc:
+        print(f"::error::Baltic feed not updated: {exc}")
+
     print("\nTRY THESE IN THIS ORDER:")
 
     base = (
@@ -362,6 +598,8 @@ def main():
     )
 
     names = [
+        BALTIC_TEST_OUTPUT,
+        BALTIC_OUTPUT,
         "openai_diag_lifestyle_1.csv",
         "openai_diag_lifestyle_10.csv",
         "openai_diag_lifestyle_50.csv",
