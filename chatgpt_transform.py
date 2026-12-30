@@ -1,6 +1,5 @@
 import csv
 import html
-import io
 import os
 import re
 import sys
@@ -10,7 +9,8 @@ import pandas as pd
 import requests
  
 DEFAULT_CROPINK_FEED_URL = (
-    "https://docs.google.com/spreadsheets/d/12Sm5z44rIO9orkzRvZkqnzuCC_LZ9arqZmbxySXc3FE/edit?gid=1053420020#gid=1053420020"
+    "https://backend.ballzy.eu/et/amfeed/feed/download"
+    "?id=102&file=cropink_et.xml"
 )
  
 REQUEST_TIMEOUT = 120
@@ -35,14 +35,12 @@ COLUMNS = [
 
 # ---------------------------------------------------------------
 # Combined EE + LV + LT feed with English links
-# Source: "EN" tab of the "Ballzy - Transform Cropink links" sheet
+# Source: Ballzy's own English product XML
 # ---------------------------------------------------------------
-BALTIC_SHEET_ID = "12Sm5z44rIO9orkzRvZkqnzuCC_LZ9arqZmbxySXc3FE"
-BALTIC_SHEET_GID = "1053420020"
-
-# Used if the sheet can't be read. transform_feed.py writes this file
-# to the repo with the same rows and columns as the EN tab.
-BALTIC_FALLBACK_CSV = "ballzy_en_catalogue.csv"
+BALTIC_FEED_URL = (
+    "https://backend.ballzy.eu/en/amfeed/feed/download"
+    "?id=101&file=cropink_en.xml"
+)
 
 BALTIC_OUTPUT = "chatgpt_ads_feed_baltics_en.csv"
 BALTIC_TEST_OUTPUT = "chatgpt_ads_feed_baltics_en_test10.csv"
@@ -52,7 +50,7 @@ BALTIC_TEST_OUTPUT = "chatgpt_ads_feed_baltics_en_test10.csv"
 BALTIC_TARGET_COUNTRIES = "EE,LV,LT"
 STORE_COUNTRY = "EE"
 
-# Off: sale prices in the sheet did not match ballzy.eu when checked.
+# Off: sale prices in the XML did not match ballzy.eu when checked.
 INCLUDE_SALE_PRICE = False
 
 BALTIC_COLUMNS = (
@@ -62,21 +60,21 @@ BALTIC_COLUMNS = (
     + (["sale_price"] if INCLUDE_SALE_PRICE else [])
 )
 
+# Colour names that are still Estonian in the English XML.
 COLOR_EN = {
-    "pruun": "brown",
     "beež": "beige",
-    "helesinine": "light blue",
     "roheliune": "green",
-    "kamuflaaž": "camouflage",
 }
 
-ENGLISH_WORDS = set(
-    "the and with for is are of to your you in this these that from".split()
-)
-ESTONIAN_WORDS = set(
-    "ja on ning sa et mis oma kui see selle need jalatsid tossud "
-    "sinu ka või spordiriided eritoode ballzy veebipoest".split()
-)
+# Descriptions that say nothing about the product.
+FILLER_DESCRIPTIONS = {
+    "",
+    "sportswear from the ballzy e-store.",
+    "*special product!",
+    "eritoode!",
+}
+
+AUDIENCES = {"men": "Men's", "women": "Women's", "kids": "Kids'"}
 
 LIFESTYLE_SIZES = [1, 10, 50, 100, 250, 500, 1000]
 BASKETBALL_SIZES = [1, 10, 50, 100, 250]
@@ -324,89 +322,43 @@ def build_products(xml_data):
     return out
 
 
-def read_baltic_source():
-    """Return the EN tab, or the matching catalogue CSV in the repo."""
-    required = {
-        "id", "title", "description", "link", "price",
-        "availability", "brand", "product_type",
-    }
-
-    def parse(text):
-        df = pd.read_csv(
-            io.StringIO(text), dtype=str, keep_default_na=False
-        )
-        df.columns = [
-            re.sub(r"^g:", "", str(c).strip()) for c in df.columns
-        ]
-        missing = required - set(df.columns)
-        if missing:
-            raise ValueError(f"missing columns: {sorted(missing)}")
-        if df.empty:
-            raise ValueError("no product rows")
-        return df
-
-    url = (
-        f"https://docs.google.com/spreadsheets/d/{BALTIC_SHEET_ID}"
-        f"/export?format=csv&gid={BALTIC_SHEET_GID}"
+def english_description(item, title, brand, kind, ns):
+    """Clean the description; replace filler with product facts."""
+    text = clean_text(
+        html.unescape(get_text(item, "g:description", ns))
     )
-
-    try:
-        response = requests.get(url, timeout=REQUEST_TIMEOUT)
-        response.raise_for_status()
-        df = parse(response.content.decode("utf-8-sig"))
-        print(f"Baltic source: Google Sheet EN tab ({len(df):,} rows)")
-        return df
-    except Exception as exc:
-        print(
-            "::warning::EN sheet not readable "
-            f"({type(exc).__name__}). Is it shared as 'Anyone with the "
-            f"link: Viewer'? Using {BALTIC_FALLBACK_CSV} instead."
-        )
-
-    with open(BALTIC_FALLBACK_CSV, encoding="utf-8-sig") as f:
-        df = parse(f.read())
-    print(f"Baltic source: {BALTIC_FALLBACK_CSV} ({len(df):,} rows)")
-    return df
-
-
-def english_description(row, title, brand):
-    """Keep English copy; replace Estonian copy with product facts."""
-    text = clean_text(html.unescape(row["description"]))
-    text = re.sub(r"\s*Vaata lähemalt ballzy\.eu\.?\s*$", "", text)
-
-    words = re.findall(r"[^\W\d_]+", text.lower())
-    english = sum(w in ENGLISH_WORDS for w in words)
-    estonian = sum(w in ESTONIAN_WORDS for w in words)
-    if english > estonian:
-        return text, False
+    text = re.sub(
+        r"\s*See more at ballzy\.eu\.?\s*$", "", text, flags=re.I
+    )
+    if text.lower() not in FILLER_DESCRIPTIONS:
+        return text[:1].upper() + text[1:], False
 
     name = title
     if brand.lower() not in title.lower():
         name = f"{brand} {title}"
 
-    color = clean_text(row.get("color", "")).lower()
+    # Unisex shoes sit under "Women's" in the category, so name an
+    # audience only when the feed lists exactly one.
+    audience = AUDIENCES.get(
+        get_custom_label(item, 4, ns).lower(), ""
+    )
+    kind = f"{audience} {kind}".strip()
+    kind = kind[:1].upper() + kind[1:]
+
+    color = clean_text(get_text(item, "g:color", ns)).lower()
     color = COLOR_EN.get(color, color)
     # The feed contains a few numeric codes instead of colours.
-    in_color = f" in {color}" if color.isascii() and re.fullmatch(
-        r"[a-z ]+", color
-    ) else ""
+    in_color = (
+        f" in {color}" if re.fullmatch(r"[a-z ]+", color) else ""
+    )
 
-    kind = clean_text(row["product_type"])
-    kind = kind[:1] + kind[1:].lower()
     return f"{name}. {kind}{in_color}, available at Ballzy.", True
 
 
-def build_baltic_products(xml_products):
-    """One row per product, valid for EE, LV and LT, with /en/ links.
-
-    Photos come from the XML because the sheet's Cropink images have
-    a price printed on them.
-    """
-    images = {
-        p["item_id"]: p["image_url"]
-        for line in xml_products.values()
-        for p in line
-    }
+def build_baltic_products(xml_data):
+    """One row per product, valid for EE, LV and LT, with /en/ links."""
+    root = ET.fromstring(xml_data)
+    ns = {"g": "http://base.google.com/ns/1.0"}
     allowed = set().union(*ALLOWED_FOOTWEAR.values())
 
     out = []
@@ -420,39 +372,41 @@ def build_baltic_products(xml_products):
     }
     rewritten = 0
 
-    for row in read_baltic_source().to_dict("records"):
+    for item in root.findall(".//item"):
+        # The English XML uses g:category, the Estonian g:product_type.
+        category = get_text(item, "g:category", ns) or get_text(
+            item, "category"
+        ) or get_text(item, "g:product_type", ns)
         kind = re.sub(
             r"^(?:men's|women's|kids')\s+",
             "",
-            clean_text(row["product_type"]).lower(),
+            clean_text(category).lower(),
         )
         if kind not in allowed:
             skipped["not footwear"] += 1
             continue
 
-        item_id = clean_text(row["id"])
-        image_url = images.get(item_id, "")
-        if not image_url or image_url.lower().split("?")[0].endswith(
-            "/logo.png"
-        ):
+        image_url = force_https(get_text(item, "g:image_link", ns))
+        if not image_url.startswith("https://") or image_url.lower(
+        ).split("?")[0].endswith("/logo.png"):
             skipped["no product photo"] += 1
             continue
 
-        url = force_https(row["link"])
+        url = force_https(get_text(item, "g:link", ns))
         if not url.startswith("https://ballzy.eu/en/"):
             skipped["not an /en/ link"] += 1
             continue
 
-        title = clean_text(html.unescape(row["title"]))
-        brand = clean_text(html.unescape(row["brand"]))
-        description, was_rewritten = english_description(
-            row, title, brand
+        item_id = clean_text(get_text(item, "g:id", ns))
+        title = clean_text(
+            html.unescape(get_text(item, "g:title", ns))
         )
-
-        price = ET.Element("price")
-        price.text = row["price"]
-        availability = ET.Element("availability")
-        availability.text = row["availability"]
+        brand = clean_text(
+            html.unescape(get_text(item, "g:brand", ns))
+        )
+        description, was_rewritten = english_description(
+            item, title, brand, kind, ns
+        )
 
         product = {
             "item_id": item_id,
@@ -461,8 +415,10 @@ def build_baltic_products(xml_products):
             "url": url,
             "image_url": image_url,
             "brand": brand,
-            "price": parse_price(price),
-            "availability": parse_availability(availability),
+            "price": parse_price(item.find("g:price", ns)),
+            "availability": parse_availability(
+                item.find("g:availability", ns)
+            ),
             "seller_name": SELLER_NAME,
             "target_countries": BALTIC_TARGET_COUNTRIES,
             "store_country": STORE_COUNTRY,
@@ -480,9 +436,7 @@ def build_baltic_products(xml_products):
             continue
 
         if INCLUDE_SALE_PRICE:
-            sale = ET.Element("sale_price")
-            sale.text = row.get("sale_price", "")
-            sale_price = parse_price(sale)
+            sale_price = parse_price(item.find("g:sale_price", ns))
             if sale_price and not (
                 0 < float(sale_price.split()[0])
                 < float(product["price"].split()[0])
@@ -495,7 +449,7 @@ def build_baltic_products(xml_products):
         out.append(product)
 
     print("\nBALTIC FEED (EE + LV + LT, EN links)")
-    print(f"Valid products:       {len(out):,}")
+    print(f"Valid products:        {len(out):,}")
     print(f"Descriptions replaced: {rewritten:,}")
     for reason, count in skipped.items():
         print(f"Skipped, {reason}: {count:,}")
@@ -583,7 +537,9 @@ def main():
     # A problem here must not stop the other feeds in the workflow.
     # The previously published Baltic file then stays in place.
     try:
-        baltic = build_baltic_products(products)
+        baltic = build_baltic_products(
+            download_feed(BALTIC_FEED_URL)
+        )
         save_file(baltic, BALTIC_OUTPUT, BALTIC_COLUMNS)
         save_file(baltic[:10], BALTIC_TEST_OUTPUT, BALTIC_COLUMNS)
     except Exception as exc:
