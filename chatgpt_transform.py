@@ -3,6 +3,7 @@ import html
 import os
 import re
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 import pandas as pd
@@ -56,14 +57,37 @@ BALTIC_TEST_OUTPUT = "chatgpt_ads_feed_baltics_en_test10.csv"
 BALTIC_TARGET_COUNTRIES = "EE,LV,LT"
 STORE_COUNTRY = "EE"
 
-# Off: sale prices in the XML did not match ballzy.eu when checked.
-INCLUDE_SALE_PRICE = False
+# Prices and stock come from Ballzy's public shop API, because the
+# prices in the XML are not kept up to date.
+BALTIC_API_URL = "https://backend.ballzy.eu/graphql"
+BALTIC_API_STORE = "en"
+BALTIC_API_BATCH = 100
+# Stop if the API knows fewer than this share of the shoes. That means
+# the API has a problem, not that the shoes are gone.
+BALTIC_MIN_FOUND = 0.6
+
+BALTIC_API_QUERY = """
+query($keys: [String]) {
+  products(filter: {url_key: {in: $keys}}, pageSize: %d) {
+    items {
+      url_key
+      stock_status
+      price_range {
+        minimum_price {
+          regular_price { value currency }
+          final_price { value }
+        }
+      }
+    }
+  }
+}
+""" % BALTIC_API_BATCH
 
 BALTIC_COLUMNS = (
     COLUMNS[:COLUMNS.index("target_countries") + 1]
     + ["store_country"]
     + COLUMNS[COLUMNS.index("target_countries") + 1:]
-    + (["sale_price"] if INCLUDE_SALE_PRICE else [])
+    + ["sale_price"]
 )
 
 # Colour names that are still Estonian in the English XML.
@@ -361,6 +385,70 @@ def english_description(item, title, brand, kind, ns):
     return f"{name}. {kind}{in_color}, available at Ballzy.", True
 
 
+def fetch_live_prices(url_keys):
+    """Current price, sale price and stock per product page.
+
+    Looks products up by page address, not SKU: a few SKUs contain a
+    special space that the API search does not find.
+    """
+    live = {}
+    for start in range(0, len(url_keys), BALTIC_API_BATCH):
+        batch = url_keys[start:start + BALTIC_API_BATCH]
+        for attempt in range(3):
+            try:
+                response = requests.post(
+                    BALTIC_API_URL,
+                    json={
+                        "query": BALTIC_API_QUERY,
+                        "variables": {"keys": batch},
+                    },
+                    headers={
+                        "Store": BALTIC_API_STORE,
+                        "User-Agent":
+                            "Ballzy-OpenAI-Feed-Diagnostic/1.0",
+                    },
+                    timeout=REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                data = response.json()
+                if data.get("errors"):
+                    raise ValueError(f"shop API: {data['errors']}")
+                items = data["data"]["products"]["items"]
+                break
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(5 * (attempt + 1))
+
+        for item in items:
+            prices = item["price_range"]["minimum_price"]
+            regular = float(prices["regular_price"]["value"] or 0)
+            final = float(prices["final_price"]["value"] or 0)
+            currency = prices["regular_price"]["currency"]
+            if regular <= 0 or final <= 0:
+                continue
+            # price is always the regular price. sale_price is filled
+            # only when the shop really charges less.
+            live[item["url_key"]] = {
+                "price": f"{max(regular, final):.2f} {currency}",
+                "sale_price": (
+                    f"{final:.2f} {currency}" if final < regular else ""
+                ),
+                "availability": (
+                    "in_stock"
+                    if item["stock_status"] == "IN_STOCK"
+                    else "out_of_stock"
+                ),
+            }
+
+    print(f"Shop API: live prices for {len(live):,} of {len(url_keys):,}")
+    if len(live) < BALTIC_MIN_FOUND * len(url_keys):
+        raise ValueError(
+            f"shop API returned only {len(live)} of {len(url_keys)} shoes"
+        )
+    return live
+
+
 def build_baltic_products(xml_data):
     """One row per product, valid for EE, LV and LT, with /en/ links."""
     root = ET.fromstring(xml_data)
@@ -371,6 +459,7 @@ def build_baltic_products(xml_data):
         for kind in kinds
     }
 
+    candidates = []
     out = []
     by_line = {line: [] for line in ALLOWED_FOOTWEAR}
     seen = set()
@@ -380,6 +469,7 @@ def build_baltic_products(xml_data):
         "not an /en/ link": 0,
         "missing value": 0,
         "duplicate ID": 0,
+        "no longer on ballzy.eu": 0,
     }
     rewritten = 0
 
@@ -426,10 +516,6 @@ def build_baltic_products(xml_data):
             "url": url,
             "image_url": image_url,
             "brand": brand,
-            "price": parse_price(item.find("g:price", ns)),
-            "availability": parse_availability(
-                item.find("g:availability", ns)
-            ),
             "seller_name": SELLER_NAME,
             "target_countries": BALTIC_TARGET_COUNTRIES,
             "store_country": STORE_COUNTRY,
@@ -446,22 +532,28 @@ def build_baltic_products(xml_data):
             skipped["duplicate ID"] += 1
             continue
 
-        if INCLUDE_SALE_PRICE:
-            sale_price = parse_price(item.find("g:sale_price", ns))
-            if sale_price and not (
-                0 < float(sale_price.split()[0])
-                < float(product["price"].split()[0])
-            ):
-                sale_price = ""
-            product["sale_price"] = sale_price
-
         seen.add(item_id)
+        candidates.append((line_by_kind[kind], product, was_rewritten))
+
+    def url_key(product):
+        return product["url"].split("?")[0].rstrip("/").split("/")[-1]
+
+    live = fetch_live_prices([url_key(c[1]) for c in candidates])
+    on_sale = 0
+    for line, product, was_rewritten in candidates:
+        current = live.get(url_key(product))
+        if current is None:
+            skipped["no longer on ballzy.eu"] += 1
+            continue
+        product.update(current)
         rewritten += was_rewritten
+        on_sale += bool(product["sale_price"])
         out.append(product)
-        by_line[line_by_kind[kind]].append(product)
+        by_line[line].append(product)
 
     print("\nBALTIC FEED (EE + LV + LT, EN links)")
     print(f"Valid products:        {len(out):,}")
+    print(f"With a sale price:     {on_sale:,}")
     print(f"Descriptions replaced: {rewritten:,}")
     for reason, count in skipped.items():
         print(f"Skipped, {reason}: {count:,}")
